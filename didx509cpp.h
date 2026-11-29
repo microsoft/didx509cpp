@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -29,6 +30,7 @@
 #include <openssl/objects.h>
 #include <openssl/opensslv.h>
 #include <openssl/pem.h>
+#include <openssl/rand.h>
 #include <openssl/safestack.h>
 #include <openssl/types.h>
 #include <openssl/x509.h>
@@ -61,9 +63,11 @@ namespace didx509
   ///
   /// FixedCapacitySignatureCache is an implementation. Others must only report
   /// a key as recorded if that exact key was given to insert(), as a signature
-  /// reported as recorded is not checked. They are called from within OpenSSL,
-  /// so must not throw. They must be safe to call concurrently if shared
-  /// between threads, and should bound their size.
+  /// reported as recorded is not checked. Keep caches in-process, do not share
+  /// them through untrusted storage, and do not persist entries across process
+  /// restarts or OpenSSL configuration changes. Methods are called from within
+  /// OpenSSL, so must not throw. Implementations must be safe to call
+  /// concurrently if shared between threads, and should bound their size.
   class SignatureCache
   {
   public:
@@ -75,6 +79,13 @@ namespace didx509
     SignatureCache(SignatureCache&&) = delete;
     SignatureCache& operator=(SignatureCache&&) = delete;
     virtual ~SignatureCache() = default;
+
+    /// Whether signatures at depth should be looked up and recorded, 0 being
+    /// the leaf. Defaults to true so implementations can filter in insert().
+    [[nodiscard]] virtual bool should_cache(int /*depth*/) const noexcept
+    {
+      return true;
+    }
 
     /// Whether the signature identified by key was recorded as valid
     [[nodiscard]] virtual bool contains(const Key& key) noexcept = 0;
@@ -88,17 +99,43 @@ namespace didx509
   /// A SignatureCache of at most capacity entries, of 72 bytes each. They are
   /// all allocated on construction, and nothing is allocated afterwards.
   ///
-  /// A key can only be held in a few of the entries, chosen from the key. When
-  /// they are all in use, the least recently used of them is replaced, so a
-  /// signature that is no longer recorded is checked again. Keys are compared
-  /// in full.
+  /// By default only issuer signatures (depth > 0) are cached, so that
+  /// one-off leaf certificates do not evict issuers or leak via timing whether
+  /// a leaf was seen before. Pass cache_leaves = true to cache leaves as well.
+  ///
+  /// A key can only be held in a few of the entries, chosen from the key mixed
+  /// with a per-instance random seed. When they are all in use, the least
+  /// recently used of them is replaced, so a signature that is no longer
+  /// recorded is checked again. Keys are compared in full.
   ///
   /// Not safe to call concurrently, so that no lock is taken. Give each thread
   /// its own, for example as a thread_local variable.
   class FixedCapacitySignatureCache : public SignatureCache
   {
   public:
-    explicit FixedCapacitySignatureCache(size_t capacity) : entries(capacity) {}
+    explicit FixedCapacitySignatureCache(
+      size_t capacity, bool cache_leaves = false) :
+      entries(capacity), seed(make_seed(this)), cache_leaves_(cache_leaves)
+    {}
+
+    [[nodiscard]] size_t capacity() const noexcept
+    {
+      return entries.size();
+    }
+
+    void clear() noexcept
+    {
+      for (auto& entry : entries)
+      {
+        entry.last_used = 0;
+      }
+      uses = 0;
+    }
+
+    [[nodiscard]] bool should_cache(int depth) const noexcept override
+    {
+      return !entries.empty() && (cache_leaves_ || depth > 0);
+    }
 
     [[nodiscard]] bool contains(const Key& key) noexcept override
     {
@@ -107,17 +144,21 @@ namespace didx509
       {
         return false;
       }
-      entry->last_used = ++uses;
+      entry->last_used = next_use();
       return true;
     }
 
-    void insert(const Key& key, int /*depth*/) noexcept override
+    void insert(const Key& key, int depth) noexcept override
     {
+      if (!cache_leaves_ && depth <= 0)
+      {
+        return;
+      }
       Entry* entry = entry_for(key);
       if (entry != nullptr)
       {
         entry->key = key;
-        entry->last_used = ++uses;
+        entry->last_used = next_use();
       }
     }
 
@@ -132,6 +173,43 @@ namespace didx509
     // How many entries a key can be held in
     static constexpr size_t ways = 8;
 
+    static uint64_t mix(uint64_t x) noexcept
+    {
+      x = (x ^ (x >> 30)) * uint64_t{0xbf58476d1ce4e5b9};
+      x = (x ^ (x >> 27)) * uint64_t{0x94d049bb133111eb};
+      return x ^ (x >> 31);
+    }
+
+    static uint64_t make_seed(const void* instance) noexcept
+    {
+      uint64_t s = 0;
+      std::array<unsigned char, sizeof(s)> bytes{};
+      ERR_set_mark();
+      if (RAND_bytes(bytes.data(), static_cast<int>(bytes.size())) == 1)
+      {
+        ERR_clear_last_mark();
+        std::memcpy(&s, bytes.data(), sizeof(s));
+        return s;
+      }
+      ERR_pop_to_mark();
+      return mix(
+        static_cast<uint64_t>(std::bit_cast<uintptr_t>(instance)) ^
+        static_cast<uint64_t>(std::time(nullptr)));
+    }
+
+    uint64_t next_use() noexcept
+    {
+      if (++uses == 0)
+      {
+        for (auto& entry : entries)
+        {
+          entry.last_used = 0;
+        }
+        uses = 1;
+      }
+      return uses;
+    }
+
     // The entry holding key, or else the one to hold it in: of those it can be
     // held in, one not in use, or else the least recently used.
     Entry* entry_for(const Key& key) noexcept
@@ -140,10 +218,14 @@ namespace didx509
       {
         return nullptr;
       }
-      // Keys are digests, so any of their bytes will do
-      uint64_t hash = 0;
-      std::memcpy(&hash, key.data(), sizeof(hash));
-      const size_t first = hash % entries.size();
+      // Mix both halves of the key with a per-instance seed so callers cannot
+      // predict which slots a certificate maps to.
+      uint64_t h0 = 0;
+      uint64_t h1 = 0;
+      std::memcpy(&h0, key.data(), sizeof(h0));
+      std::memcpy(&h1, key.data() + (key.size() / 2), sizeof(h1));
+      const auto first =
+        static_cast<size_t>(mix(mix(h0 ^ seed) ^ h1) % entries.size());
       Entry* oldest = nullptr;
       for (size_t i = 0; i < std::min(ways, entries.size()); ++i)
       {
@@ -161,7 +243,9 @@ namespace didx509
     }
 
     std::vector<Entry> entries;
+    uint64_t seed = 0;
     uint64_t uses = 0;
+    bool cache_leaves_ = false;
   };
 
   namespace
@@ -1505,13 +1589,27 @@ namespace didx509
     inline bool signature_cache_key(
       X509* subject, X509* issuer, SignatureCache::Key& key)
     {
+      if (subject == nullptr || issuer == nullptr)
+      {
+        return false;
+      }
+      X509_PUBKEY* pubkey = X509_get_X509_PUBKEY(issuer);
+      if (pubkey == nullptr)
+      {
+        return false;
+      }
+
       constexpr unsigned int sha256_size = 32;
       unsigned int digest_size = 0;
+      // Do not leave errors on OpenSSL's error queue if key computation fails
+      // and verification falls back to an uncached check.
+      ERR_set_mark();
 
       unsigned char* der = nullptr;
       int der_size = i2d_X509(subject, &der);
       if (der_size <= 0)
       {
+        ERR_pop_to_mark();
         return false;
       }
       int rc = EVP_Digest(
@@ -1519,13 +1617,15 @@ namespace didx509
       OPENSSL_free(der);
       if (rc != 1 || digest_size != sha256_size)
       {
+        ERR_pop_to_mark();
         return false;
       }
 
       der = nullptr;
-      der_size = i2d_X509_PUBKEY(X509_get_X509_PUBKEY(issuer), &der);
+      der_size = i2d_X509_PUBKEY(pubkey, &der);
       if (der_size <= 0)
       {
+        ERR_pop_to_mark();
         return false;
       }
       rc = EVP_Digest(
@@ -1536,7 +1636,13 @@ namespace didx509
         EVP_sha256(),
         nullptr);
       OPENSSL_free(der);
-      return rc == 1 && digest_size == sha256_size;
+      if (rc != 1 || digest_size != sha256_size)
+      {
+        ERR_pop_to_mark();
+        return false;
+      }
+      ERR_clear_last_mark();
+      return true;
     }
 
     inline bool verify_signature(
@@ -1547,8 +1653,8 @@ namespace didx509
       int depth)
     {
       SignatureCache::Key cache_key{};
-      const bool cacheable =
-        cache != nullptr && signature_cache_key(subject, issuer, cache_key);
+      const bool cacheable = cache != nullptr && cache->should_cache(depth) &&
+        signature_cache_key(subject, issuer, cache_key);
       if (cacheable && cache->contains(cache_key))
       {
         return true;
@@ -1595,7 +1701,8 @@ namespace didx509
       X509_STORE_CTX_set_error_depth(ctx, depth);
       X509_STORE_CTX_set_current_cert(ctx, cert);
       X509_STORE_CTX_set_error(ctx, err);
-      return X509_STORE_CTX_get_verify_cb(ctx)(0, ctx);
+      const X509_STORE_CTX_verify_cb cb = X509_STORE_CTX_get_verify_cb(ctx);
+      return cb != nullptr ? cb(0, ctx) : 0;
     }
 
     /// OpenSSL's ossl_x509_check_cert_time, for a certificate in the chain.
@@ -1681,8 +1788,13 @@ namespace didx509
       auto* cache =
         static_cast<SignatureCache*>(X509_STORE_CTX_get_app_data(ctx));
       STACK_OF(X509)* chain = X509_STORE_CTX_get0_chain(ctx);
-      const unsigned long flags =
-        X509_VERIFY_PARAM_get_flags(X509_STORE_CTX_get0_param(ctx));
+      const X509_VERIFY_PARAM* param = X509_STORE_CTX_get0_param(ctx);
+      if (chain == nullptr || param == nullptr)
+      {
+        X509_STORE_CTX_set_error(ctx, X509_V_ERR_UNSPECIFIED);
+        return 0;
+      }
+      const unsigned long flags = X509_VERIFY_PARAM_get_flags(param);
 
       int n = sk_X509_num(chain) - 1;
       if (n < 0)
@@ -1762,7 +1874,8 @@ namespace didx509
 
         X509_STORE_CTX_set_current_cert(ctx, xs);
         X509_STORE_CTX_set_error_depth(ctx, n);
-        if (X509_STORE_CTX_get_verify_cb(ctx)(1, ctx) == 0)
+        const X509_STORE_CTX_verify_cb cb = X509_STORE_CTX_get_verify_cb(ctx);
+        if (cb != nullptr && cb(1, ctx) == 0)
         {
           return 0;
         }

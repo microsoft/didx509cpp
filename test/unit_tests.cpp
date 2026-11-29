@@ -17,9 +17,11 @@
 #include <iostream>
 #include <memory>
 #include <openssl/asn1.h>
+#include <openssl/crypto.h>
 #include <openssl/ec.h>
 #include <openssl/evp.h>
 #include <openssl/obj_mac.h>
+#include <openssl/objects.h>
 #include <openssl/ossl_typ.h>
 #include <openssl/pem.h>
 #include <openssl/safestack.h>
@@ -1668,6 +1670,9 @@ struct TestCertificateOptions
   std::optional<time_t> not_after = std::nullopt;
   // Defaults to what a CA or a leaf needs
   const char* key_usage = nullptr;
+  const char* subject_alt_name = nullptr;
+  const char* name_constraints = nullptr;
+  bool strip_key_parameters = false;
 };
 
 // A PEM certificate for subject_key, issued by issuer with signing_key, or
@@ -1705,6 +1710,18 @@ std::string make_test_certificate(
     CHECKNULL(X509_gmtime_adj(X509_getm_notAfter(x), one_year_s));
   }
   CHECK1(X509_set_pubkey(x, subject_key.pkey.get()));
+  if (options.strip_key_parameters)
+  {
+    X509_PUBKEY* pub = X509_get_X509_PUBKEY(x);
+    ASN1_OBJECT* aobj = nullptr;
+    const unsigned char* pk = nullptr;
+    int pklen = 0;
+    CHECK1(X509_PUBKEY_get0_param(&aobj, &pk, &pklen, nullptr, pub));
+    auto* copy = static_cast<unsigned char*>(OPENSSL_memdup(pk, pklen));
+    CHECKNULL(copy);
+    CHECK1(X509_PUBKEY_set0_param(
+      pub, OBJ_dup(aobj), V_ASN1_UNDEF, nullptr, copy, pklen));
+  }
   CHECK1(X509_NAME_add_entry_by_txt(
     X509_get_subject_name(x),
     "CN",
@@ -1740,6 +1757,14 @@ std::string make_test_certificate(
   if (options.authority_key_id)
   {
     add_test_extension(x, &ctx, NID_authority_key_identifier, "keyid:always");
+  }
+  if (options.subject_alt_name != nullptr)
+  {
+    add_test_extension(x, &ctx, NID_subject_alt_name, options.subject_alt_name);
+  }
+  if (options.name_constraints != nullptr)
+  {
+    add_test_extension(x, &ctx, NID_name_constraints, options.name_constraints);
   }
   if (X509_sign(x, signing_key.pkey.get(), EVP_sha256()) <= 0)
   {
@@ -2082,11 +2107,17 @@ SignatureCache::Key test_cache_key(uint32_t n)
 TEST_CASE("Fixed capacity signature cache compares keys in full")
 {
   FixedCapacitySignatureCache cache(16);
+  CHECK(cache.capacity() == 16);
   const auto key = test_cache_key(0);
   CHECK_FALSE(cache.contains(key));
   // Not even the key that unused entries are initialised with
   CHECK_FALSE(cache.contains(SignatureCache::Key{}));
+  // Leaves (depth 0) are not recorded by default
+  CHECK_FALSE(cache.should_cache(0));
+  CHECK(cache.should_cache(1));
   cache.insert(key, 0);
+  CHECK_FALSE(cache.contains(key));
+  cache.insert(key, 1);
   CHECK(cache.contains(key));
 
   // A key that differs in any one byte is another key
@@ -2099,6 +2130,9 @@ TEST_CASE("Fixed capacity signature cache compares keys in full")
   }
   CHECK(found == 0);
   CHECK(cache.contains(key));
+
+  cache.clear();
+  CHECK_FALSE(cache.contains(key));
 }
 
 TEST_CASE("Fixed capacity signature cache holds at most its capacity")
@@ -2109,7 +2143,7 @@ TEST_CASE("Fixed capacity signature cache holds at most its capacity")
     FixedCapacitySignatureCache cache(capacity);
     for (uint32_t n = 0; n < inserted; ++n)
     {
-      cache.insert(test_cache_key(n), 0);
+      cache.insert(test_cache_key(n), 1);
     }
     size_t held = 0;
     size_t held_of_last_inserted = 0;
@@ -2134,7 +2168,8 @@ TEST_CASE("Fixed capacity signature cache holds at most its capacity")
 
 TEST_CASE("Fixed capacity signature cache replaces the least recently used")
 {
-  // Keys with the same first bytes can be held in the same 8 entries
+  // Keys with the same first 8 bytes of both halves can be held in the same 8
+  // entries
   const auto key = [](uint8_t n) {
     SignatureCache::Key k{};
     k.back() = n;
@@ -2143,11 +2178,11 @@ TEST_CASE("Fixed capacity signature cache replaces the least recently used")
   FixedCapacitySignatureCache cache(100);
   for (uint8_t n = 1; n <= 8; ++n)
   {
-    cache.insert(key(n), 0);
+    cache.insert(key(n), 1);
   }
   // 1 is now the most recently used, and 2 the least
   CHECK(cache.contains(key(1)));
-  cache.insert(key(9), 0);
+  cache.insert(key(9), 1);
 
   std::vector<uint8_t> held;
   for (uint8_t n = 1; n <= 9; ++n)
@@ -2183,17 +2218,123 @@ TEST_CASE("Fixed capacity signature cache skips checks already made")
     "did:x509:0:sha256:hH32p4SXlD8n_HLrk_mmNzIKArVh0KkbCeh6eAftfGE"
     "::subject:CN:Microsoft%20Corporation";
 
-  CountingFixedCapacitySignatureCache cache(16);
-  CHECK(resolve_outcome(pems, did, true, &cache) == "ok");
-  CHECK(cache.hits == 0);
-  CHECK(resolve_outcome(pems, did, true, &cache) == "ok");
-  CHECK(cache.hits == 3);
+  // By default only issuers (root and intermediate) are cached, not the leaf
+  CountingFixedCapacitySignatureCache issuers_only(16);
+  CHECK(resolve_outcome(pems, did, true, &issuers_only) == "ok");
+  CHECK(issuers_only.hits == 0);
+  CHECK(resolve_outcome(pems, did, true, &issuers_only) == "ok");
+  CHECK(issuers_only.hits == 2);
+
+  // With cache_leaves = true, all three certificates are cached
+  CountingFixedCapacitySignatureCache with_leaves(16, true);
+  CHECK(resolve_outcome(pems, did, true, &with_leaves) == "ok");
+  CHECK(with_leaves.hits == 0);
+  CHECK(resolve_outcome(pems, did, true, &with_leaves) == "ok");
+  CHECK(with_leaves.hits == 3);
 
   // One that holds nothing checks every signature every time
-  CountingFixedCapacitySignatureCache empty(0);
+  CountingFixedCapacitySignatureCache empty(0, true);
   CHECK(resolve_outcome(pems, did, true, &empty) == "ok");
   CHECK(resolve_outcome(pems, did, true, &empty) == "ok");
   CHECK(empty.hits == 0);
+}
+
+TEST_CASE("Fixed capacity signature cache resists leaf churn by default")
+{
+  const TestKey root_key;
+  const TestKey intermediate_key;
+  const auto root =
+    make_test_certificate("Test Root", root_key, "", root_key, true);
+  const auto intermediate = make_test_certificate(
+    "Test Intermediate", intermediate_key, root, root_key, true);
+  const auto did = did_for_root(root);
+
+  CountingFixedCapacitySignatureCache cache(8);
+  constexpr size_t leaf_count = 32;
+  size_t failures = 0;
+  for (size_t i = 0; i < leaf_count; ++i)
+  {
+    const TestKey leaf_key;
+    const auto leaf = make_test_certificate(
+      "Test Leaf", leaf_key, intermediate, intermediate_key, false);
+    failures +=
+      resolve_outcome({leaf, intermediate, root}, did, true, &cache) == "ok" ?
+      0 :
+      1;
+  }
+  CHECK(failures == 0);
+  // Both CA signatures stayed cached across all subsequent unique leaves
+  CHECK(cache.hits == 2 * (leaf_count - 1));
+}
+
+TEST_CASE("Signature cache still enforces name constraints and key decoding")
+{
+  const TestKey root_key;
+  const TestKey intermediate_key;
+  const TestKey leaf_key;
+  const auto root =
+    make_test_certificate("Test Root", root_key, "", root_key, true);
+  const auto constrained_intermediate = make_test_certificate(
+    "Test Constrained CA",
+    intermediate_key,
+    root,
+    root_key,
+    true,
+    {.name_constraints = "critical,permitted;DNS:.example.com"});
+  const auto allowed_leaf = make_test_certificate(
+    "Test Leaf",
+    leaf_key,
+    constrained_intermediate,
+    intermediate_key,
+    false,
+    {.subject_alt_name = "DNS:good.example.com"});
+  const auto forbidden_leaf = make_test_certificate(
+    "Test Leaf",
+    leaf_key,
+    constrained_intermediate,
+    intermediate_key,
+    false,
+    {.subject_alt_name = "DNS:bad.other.test"});
+  const auto did = did_for_root(root);
+
+  CountingSignatureCache cache;
+  REQUIRE(
+    resolve_outcome(
+      {allowed_leaf, constrained_intermediate, root}, did, true, &cache) ==
+    "ok");
+  REQUIRE(
+    resolve_outcome(
+      {allowed_leaf, constrained_intermediate, root}, did, true, &cache) ==
+    "ok");
+  REQUIRE(cache.hits == 3);
+
+  const std::vector<std::string> forbidden_chain = {
+    forbidden_leaf, constrained_intermediate, root};
+  const auto uncached = resolve_outcome(forbidden_chain, did, true, nullptr);
+  CHECK(uncached.find("permitted subtree violation") != std::string::npos);
+  CHECK(resolve_outcome(forbidden_chain, did, true, &cache) == uncached);
+
+  // An issuer whose SPKI omits its key parameters cannot decode or enter the
+  // cache.
+  const auto stripped_intermediate = make_test_certificate(
+    "Test Stripped CA",
+    intermediate_key,
+    root,
+    root_key,
+    true,
+    {.strip_key_parameters = true});
+  const auto leaf_under_stripped = make_test_certificate(
+    "Test Leaf", leaf_key, stripped_intermediate, intermediate_key, false);
+  const std::vector<std::string> stripped_chain = {
+    leaf_under_stripped, stripped_intermediate, root};
+  CountingSignatureCache stripped_cache;
+  const auto stripped_uncached =
+    resolve_outcome(stripped_chain, did, true, nullptr);
+  CHECK(stripped_uncached != "ok");
+  CHECK(
+    resolve_outcome(stripped_chain, did, true, &stripped_cache) ==
+    stripped_uncached);
+  CHECK(stripped_cache.keys.empty());
 }
 
 TEST_CASE(
@@ -2248,10 +2389,10 @@ TEST_CASE("Fixed capacity signature cache as a thread_local variable")
     thread.join();
   }
 
-  // Every thread started with nothing recorded, and then found the three
+  // Every thread started with nothing recorded, and then found the two CA
   // signatures of the chain on every resolution but its first.
   CHECK(failures == std::vector<size_t>(thread_count, 0));
-  CHECK(hits == std::vector<size_t>(thread_count, 3 * (resolutions - 1)));
+  CHECK(hits == std::vector<size_t>(thread_count, 2 * (resolutions - 1)));
 }
 }
 
