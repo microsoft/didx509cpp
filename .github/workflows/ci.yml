@@ -92,32 +92,48 @@ jobs:
   build-test-azure-linux:
     runs-on: ubuntu-latest
     container:
-      image: mcr.microsoft.com/azurelinux/base/core:3.0
+      image: ${{ matrix.image }}
 
     strategy:
       fail-fast: false
       matrix:
+        azure_linux: [3, 4]
         build_type: [Debug, Release]
         compiler: [g++, clang++]
+        include:
+          - azure_linux: 3
+            image: mcr.microsoft.com/azurelinux/base/core:3.0
+          - azure_linux: 4
+            image: mcr.microsoft.com/azurelinux/core:4
 
     steps:
-      - name: Checkout dependencies
+      - name: Install Azure Linux 3 dependencies
+        if: matrix.azure_linux == 3
         shell: bash
         run: |
           set -ex
           gpg --import /etc/pki/rpm-gpg/MICROSOFT-RPM-GPG-KEY
           tdnf -y update
-          tdnf -y install ca-certificates git
+          tdnf -y install ca-certificates git build-essential cmake openssl-devel curl-devel clang-tools-extra
+
+      - name: Install Azure Linux 4 dependencies
+        if: matrix.azure_linux == 4
+        shell: bash
+        run: |
+          dnf -y install ca-certificates git gcc-c++ make cmake openssl-devel pkgconf-pkg-config
+          # Do not silently compile out the ML-DSA tests on Azure Linux 4.
+          pkg-config --atleast-version=3.5 libcrypto
 
       - name: Install clang
         if: matrix.compiler == 'clang++'
-        run: tdnf -y install clang
+        run: |
+          if [ "${{ matrix.azure_linux }}" = 4 ]; then
+            dnf -y install clang compiler-rt
+          else
+            tdnf -y install clang
+          fi
 
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Build dependencies
-        shell: bash
-        run: tdnf -y install build-essential cmake openssl-devel curl-devel clang-tools-extra
 
       - name: Create Build Environment
         run: cmake -E make_directory build/${{ matrix.build_type }}

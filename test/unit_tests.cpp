@@ -14,9 +14,12 @@
 #include <memory>
 #include <openssl/asn1.h>
 #include <openssl/evp.h>
+#include <openssl/obj_mac.h>
+#include <openssl/opensslv.h>
 #include <openssl/ossl_typ.h>
 #include <openssl/pem.h>
 #include <openssl/x509.h>
+#include <openssl/x509v3.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -1416,6 +1419,131 @@ TEST_CASE("to_base64 and to_base64url empty input")
   CHECK(to_base64({}) == "");
   CHECK(to_base64url({}) == "");
 }
+
+#if OPENSSL_VERSION_NUMBER >= 0x30500000L
+struct TestCertificate
+{
+  UqSSLOBJECT<EVP_PKEY, EVP_PKEY_new, EVP_PKEY_free> key;
+  UqSSLOBJECT<X509, X509_new, X509_free> cert;
+
+  explicit TestCertificate(
+    const char* algorithm,
+    const TestCertificate* issuer = nullptr,
+    const char* usage = "digitalSignature") :
+    key(EVP_PKEY_Q_keygen(nullptr, nullptr, algorithm), EVP_PKEY_free) // NOLINT(cppcoreguidelines-pro-type-vararg)
+  {
+    const auto& signer = issuer == nullptr ? *this : *issuer;
+    CHECK1(X509_set_version(cert, X509_VERSION_3));
+    CHECK1(ASN1_INTEGER_set(
+      X509_get_serialNumber(cert), issuer == nullptr ? 1 : 2));
+    CHECKNULL(X509_gmtime_adj(X509_getm_notBefore(cert), -60));
+    CHECKNULL(X509_gmtime_adj(X509_getm_notAfter(cert), 3600));
+    CHECK1(X509_set_pubkey(cert, key));
+    static constexpr unsigned char root_cn[] = "Root";
+    static constexpr unsigned char leaf_cn[] = "Leaf";
+    CHECK1(X509_NAME_add_entry_by_txt(
+      X509_get_subject_name(cert),
+      "CN",
+      MBSTRING_ASC,
+      issuer == nullptr ? root_cn : leaf_cn,
+      -1,
+      -1,
+      0));
+    CHECK1(X509_set_issuer_name(cert, X509_get_subject_name(signer.cert)));
+
+    X509V3_CTX ctx{};
+    X509V3_set_ctx(&ctx, signer.cert, cert, nullptr, nullptr, 0);
+    const auto add_extension = [&](int nid, const char* value) {
+      const UqSSLOBJECT<X509_EXTENSION, X509_EXTENSION_new, X509_EXTENSION_free>
+        ext(X509V3_EXT_nconf_nid(nullptr, &ctx, nid, value), X509_EXTENSION_free);
+      CHECK1(X509_add_ext(cert, ext, -1));
+    };
+    if (issuer == nullptr)
+    {
+      add_extension(NID_basic_constraints, "critical,CA:TRUE");
+      add_extension(NID_key_usage, "critical,keyCertSign");
+      add_extension(NID_subject_key_identifier, "hash");
+    }
+    else
+    {
+      add_extension(NID_authority_key_identifier, "keyid:always");
+      if (usage != nullptr)
+      {
+        add_extension(NID_key_usage, usage);
+      }
+    }
+    CHECK0(X509_sign(cert, signer.key, nullptr));
+  }
+
+  [[nodiscard]] std::string pem() const
+  {
+    const UqBIO bio;
+    CHECK1(PEM_write_bio_X509(bio, cert));
+    return bio.to_string();
+  }
+
+  [[nodiscard]] std::string did() const
+  {
+    return "did:x509:0:sha256:" + to_base64url(sha256(UqX509(cert).der())) +
+      "::subject:CN:Leaf";
+  }
+};
+
+TEST_CASE("ML-DSA roots and leaves resolve independently")
+{
+  for (const auto* algorithm : {"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"})
+  {
+    CAPTURE(std::string_view(algorithm));
+    const TestCertificate root(algorithm);
+    const TestCertificate classical_leaf("ED25519", &root);
+    const auto chain = classical_leaf.pem() + root.pem();
+    test_resolve_success(chain, root.did());
+    const auto doc = nlohmann::json::parse(resolve(chain, root.did()));
+    CHECK(doc["verificationMethod"][0]["publicKeyJwk"]["crv"] == "Ed25519");
+
+    const TestCertificate classical_root("ED25519");
+    for (const auto* issuer : {&classical_root, &root})
+    {
+      const TestCertificate leaf(
+        algorithm, issuer, issuer == &root ? "digitalSignature" : nullptr);
+      const auto did = issuer->did();
+      const auto pem = leaf.pem() + issuer->pem();
+      test_resolve_success(pem, did);
+      const auto document = nlohmann::json::parse(resolve(pem, did));
+      CHECK(document["authentication"] == nlohmann::json::array({did + "#0"}));
+      CHECK(document["assertionMethod"] == nlohmann::json::array({did + "#0"}));
+      CHECK_FALSE(document.contains("keyAgreement"));
+
+      const auto* bits = X509_get0_pubkey_bitstr(leaf.cert);
+      const auto* data = ASN1_STRING_get0_data(bits);
+      const std::vector<uint8_t> raw(data, data + ASN1_STRING_length(bits));
+      const nlohmann::json expected = {
+        {"kty", "AKP"}, {"alg", algorithm}, {"pub", to_base64url(raw)}};
+      CHECK(document["verificationMethod"][0]["publicKeyJwk"] == expected);
+    }
+  }
+}
+
+TEST_CASE("ML-DSA rejects invalid signatures and incompatible leaf usages")
+{
+  const TestCertificate root("ML-DSA-65");
+  const TestCertificate leaf("ML-DSA-65", &root);
+  CHECK0(X509_sign(leaf.cert, leaf.key, nullptr));
+  test_resolve_error(
+    leaf.pem() + root.pem(), root.did(), "certificate chain verification failed");
+
+  for (const auto* usage : {"digitalSignature,keyAgreement",
+                            "digitalSignature,keyEncipherment",
+                            "nonRepudiation"})
+  {
+    CAPTURE(std::string_view(usage));
+    const TestCertificate invalid("ML-DSA-44", &root, usage);
+    const auto* error = "ML-DSA certificate key usage";
+    test_resolve_error(invalid.pem() + root.pem(), root.did(), error);
+    test_resolve_jwk_error({invalid.pem(), root.pem()}, root.did(), error);
+  }
+}
+#endif
 
 TEST_CASE("TestEd25519Resolution")
 {

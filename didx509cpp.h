@@ -727,6 +727,29 @@ namespace didx509
         return !(*this == other);
       }
 
+      struct MlDsaParameters
+      {
+        const char* algorithm;
+        size_t public_key_size;
+      };
+
+      [[nodiscard]] std::optional<MlDsaParameters> ml_dsa_parameters() const
+      {
+        // Provider-backed ML-DSA keys can have EVP_PKEY_base_id() == 0.
+        static constexpr MlDsaParameters algorithms[] = {
+          {.algorithm = "ML-DSA-44", .public_key_size = 1312},
+          {.algorithm = "ML-DSA-65", .public_key_size = 1952},
+          {.algorithm = "ML-DSA-87", .public_key_size = 2592}};
+        for (const auto& params : algorithms)
+        {
+          if (EVP_PKEY_is_a(*this, params.algorithm) == 1)
+          {
+            return params;
+          }
+        }
+        return std::nullopt;
+      }
+
       UqBIGNUM get_bn_param(const char* key_name) const
       {
         BIGNUM* bn = nullptr;
@@ -1132,6 +1155,19 @@ namespace didx509
         std::string r = "{";
 
         UqEVP_PKEY pk = X509_get0_pubkey(*this);
+        if (const auto params = pk.ml_dsa_parameters())
+        {
+          // RFC 9964: "pub" contains the raw FIPS 204 public key, not SPKI.
+          std::vector<uint8_t> raw_key(params->public_key_size);
+          size_t size = raw_key.size();
+          CHECK1(EVP_PKEY_get_raw_public_key(pk, raw_key.data(), &size));
+          if (size != raw_key.size())
+          {
+            throw std::runtime_error("invalid ML-DSA public key size");
+          }
+          return r + R"("kty":"AKP","alg":")" + params->algorithm +
+            R"(","pub":")" + to_base64url(raw_key) + R"("})";
+        }
         auto base_id = EVP_PKEY_base_id(pk);
         switch (base_id)
         {
@@ -1997,25 +2033,27 @@ namespace didx509
     {
       const bool include_assertion_method =
         !cert.has_key_usage() || cert.has_key_usage_digital_signature();
-      if (EVP_PKEY_base_id(cert.public_key()) == EVP_PKEY_ED25519)
+      const auto key = cert.public_key();
+      const bool ed25519 = EVP_PKEY_base_id(key) == EVP_PKEY_ED25519;
+      if (ed25519 || key.ml_dsa_parameters())
       {
-        // RFC 8410 section 5: an Ed25519 end-entity key usage may only
-        // contain digitalSignature and nonRepudiation. Key agreement and
-        // encipherment usages do not apply to EdDSA keys.
+        // RFC 8410 and RFC 9881, section 5: signing keys cannot be used for
+        // key agreement or encipherment, even alongside digitalSignature.
+        const std::string algorithm = ed25519 ? "Ed25519" : "ML-DSA";
         if (cert.has_key_usage_key_agreement())
         {
           throw std::runtime_error(
-            "Ed25519 certificate key usage must not include key agreement");
+            algorithm + " certificate key usage must not include key agreement");
         }
         if (cert.has_key_usage_encipherment())
         {
           throw std::runtime_error(
-            "Ed25519 certificate key usage must not include encipherment");
+            algorithm + " certificate key usage must not include encipherment");
         }
         if (!include_assertion_method)
         {
           throw std::runtime_error(
-            "Ed25519 certificate key usage must include digital signature");
+            algorithm + " certificate key usage must include digital signature");
         }
         return {true, false};
       }
