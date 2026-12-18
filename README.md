@@ -103,7 +103,17 @@ JWK itself, and therefore `resolve_jwk()`, is unchanged.
 
 ## Supported public keys
 
-The resolver exports RSA, EC (P-256, P-384, and P-521), and Ed25519 public keys.
+The resolver exports RSA, EC (P-256, P-384, and P-521), Ed25519, and ML-DSA
+public keys.
+
+With OpenSSL 3.5 or newer, ML-DSA-44, ML-DSA-65, and ML-DSA-87 can be used
+for issuers, leaves, or both. Only the leaf key determines the exported JWK.
+An ML-DSA leaf produces an [RFC 9964](https://www.rfc-editor.org/rfc/rfc9964)
+JWK with `kty: "AKP"`, the parameter set in `alg`, and the base64url-encoded
+raw public key in `pub`. As with Ed25519, the leaf is signing-only and
+cannot have key agreement or encipherment usages
+([RFC 9881 section 5](https://www.rfc-editor.org/rfc/rfc9881#section-5)).
+
 Ed25519 keys are exported as an
 [RFC 8037](https://www.rfc-editor.org/rfc/rfc8037) JWK with `kty: "OKP"`,
 `crv: "Ed25519"`, and the base64url-encoded 32-byte public key in `x`. The
